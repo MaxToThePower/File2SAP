@@ -1,0 +1,509 @@
+class ZCL_Z_FILE2SAP_DPC_EXT definition
+  public
+  inheriting from ZCL_Z_FILE2SAP_DPC
+  create public .
+
+public section.
+
+  methods /IWBEP/IF_MGW_APPL_SRV_RUNTIME~CREATE_STREAM
+    redefinition .
+protected section.
+
+  methods ZC_C_F2S_SCENARI_GET_ENTITYSET
+    redefinition .
+private section.
+
+  class-methods WRITE_LOG
+    importing
+      !IV_UPDATESET type ZF2S_IMPORT
+      !IV_LOGLEVEL type I
+      !IV_FILENAME type STRING
+      !IV_LOGMESSAGE type STRING optional .
+ENDCLASS.
+
+
+
+CLASS ZCL_Z_FILE2SAP_DPC_EXT IMPLEMENTATION.
+
+
+* <SIGNATURE>---------------------------------------------------------------------------------------+
+* | Instance Public Method ZCL_Z_FILE2SAP_DPC_EXT->/IWBEP/IF_MGW_APPL_SRV_RUNTIME~CREATE_STREAM
+* +-------------------------------------------------------------------------------------------------+
+* | [--->] IV_ENTITY_NAME                 TYPE        STRING(optional)
+* | [--->] IV_ENTITY_SET_NAME             TYPE        STRING(optional)
+* | [--->] IV_SOURCE_NAME                 TYPE        STRING(optional)
+* | [--->] IS_MEDIA_RESOURCE              TYPE        TY_S_MEDIA_RESOURCE
+* | [--->] IT_KEY_TAB                     TYPE        /IWBEP/T_MGW_NAME_VALUE_PAIR(optional)
+* | [--->] IT_NAVIGATION_PATH             TYPE        /IWBEP/T_MGW_NAVIGATION_PATH(optional)
+* | [--->] IV_SLUG                        TYPE        STRING
+* | [--->] IO_TECH_REQUEST_CONTEXT        TYPE REF TO /IWBEP/IF_MGW_REQ_ENTITY_C(optional)
+* | [<---] ER_ENTITY                      TYPE REF TO DATA
+* | [!CX!] /IWBEP/CX_MGW_BUSI_EXCEPTION
+* | [!CX!] /IWBEP/CX_MGW_TECH_EXCEPTION
+* +--------------------------------------------------------------------------------------</SIGNATURE>
+  METHOD /iwbep/if_mgw_appl_srv_runtime~create_stream.
+
+    DATA: ls_data           TYPE zcl_z_file2sap_mpc=>ts_exceldata,
+          ls_dataset        TYPE zf2s_import,
+          ls_log            TYPE zf2s_import_log,
+          lv_runid          TYPE /mxf/dte_vrunid,
+          lt_return         TYPE bapirettab,
+          ls_return         LIKE LINE OF lt_return,
+          lv_status         TYPE zf2s_import_status,
+          lv_media_resource TYPE xstring,
+          lref_excel        TYPE REF TO cl_fdt_xl_spreadsheet,
+          lref_excel_core   TYPE REF TO cx_fdt_excel_core,
+          lref_data         TYPE REF TO data,
+          ls_updateset      TYPE zf2s_import,
+          lv_message        TYPE string,
+          lv_check          TYPE char1.
+
+    DATA lv_return_msg TYPE string.
+
+    IF iv_entity_name <> 'ExcelData'.
+      EXIT.
+    ENDIF.
+
+    IF is_media_resource-value IS INITIAL.
+      EXIT.
+    ENDIF.
+
+    GET PARAMETER ID 'MXF/ALT_CHECK' FIELD lv_check.
+    IF lv_check = 'X'.
+      EXIT.
+    ENDIF.
+
+    lv_media_resource = is_media_resource-value.
+
+    CALL FUNCTION 'GUID_CREATE'
+      IMPORTING
+        ev_guid_16 = ls_dataset-import_id.
+
+    ls_dataset-import_by = sy-uname.
+    GET TIME STAMP FIELD ls_dataset-import_on.
+    ls_dataset-slug = iv_slug.
+    SPLIT ls_dataset-slug AT '|' INTO DATA(lv_strucname) DATA(lv_length) ls_data-filename DATA(lv_mappingid).
+    ls_dataset-content = is_media_resource-value.
+    ls_dataset-status = 'W'.
+    ls_dataset-mappingid = lv_mappingid.
+
+    INSERT INTO zf2s_import VALUES ls_dataset.
+
+    COMMIT WORK.
+
+
+    copy_data_to_ref(
+    EXPORTING
+      is_data = ls_data
+    CHANGING
+      cr_data = er_entity ).
+
+    "   SPLIT ls_data-filename AT '.' INTO DATA(lv_strucname) DATA(lv_xlsx_ending).
+    " REPLACE 'ZMXF_STR_' IN lv_strucname WITH '/MXF/GEN_VTYPE_'.
+    SELECT SINGLE function_name
+    FROM zf2s_mxf_map
+    INTO @DATA(lv_funcname)
+          WHERE structure_name = @lv_strucname.
+    IF sy-subrc <> 0.
+      "Filename passt nicht
+
+      ls_updateset = ls_dataset.
+      ls_updateset-status = 'E'.
+      GET TIME STAMP FIELD ls_updateset-import_on.
+      UPDATE zf2s_import FROM @ls_updateset.
+
+    ELSE.
+      write_log( EXPORTING iv_updateset = ls_dataset
+        iv_filename = ls_data-filename
+        iv_loglevel = 1 ).
+
+      ls_updateset = ls_dataset.
+
+      TRY.
+          CALL FUNCTION lv_funcname
+            EXPORTING
+              iv_guid  = ls_dataset-import_id
+            IMPORTING
+              ev_runid = lv_runid
+              return   = lt_return.
+        CATCH cx_root INTO DATA(lx_root).
+          ls_updateset-status = 'E'.
+          UPDATE zf2s_import FROM @ls_updateset.
+
+          write_log( EXPORTING iv_updateset = ls_updateset
+            iv_filename = ls_data-filename
+            iv_loglevel = 1 ).
+
+          CONCATENATE '[[messages]]' 'Datei konnte im System nicht verarbeitet werden.' '[[/messages]]' INTO ls_data-message.
+
+          DATA(lv_msg_txt) = lx_root->get_text( ).
+          MOVE lv_msg_txt TO ls_data-message.
+
+          write_log( EXPORTING iv_updateset = ls_updateset
+            iv_filename = ls_data-filename
+            iv_loglevel = 2
+            iv_logmessage = ls_data-message ).
+
+          ls_data-timestamp = ls_updateset-import_on.
+
+          copy_data_to_ref(
+          EXPORTING
+            is_data = ls_data
+          CHANGING
+            cr_data = er_entity ).
+          RETURN.
+      ENDTRY.
+
+      "Statistik holen
+      READ TABLE lt_return INTO DATA(ls_statistics) WITH KEY id = 'MXF_Statistics'.
+
+      "Statistik aus Return-Tabelle löschen
+      LOOP AT lt_return INTO DATA(ls_stat) WHERE id = 'MXF_Statistics'.
+        DELETE TABLE lt_return FROM ls_stat.
+      ENDLOOP.
+
+      ls_updateset-run_id = lv_runid.
+
+      READ TABLE lt_return INTO ls_return WITH KEY type = 'E'.
+      IF sy-subrc = 0.
+        lv_status = 'E'.
+      ELSE.
+        lv_status = 'I'.
+      ENDIF.
+      ls_updateset-status = lv_status.
+      UPDATE zf2s_import FROM @ls_updateset.
+
+*      Ausgabe nicht notwendig
+*      DATA lv_logmessage TYPE string.
+*      IF lv_status = 'E'.
+*        lv_logmessage = 'Import der Daten bei MXF Weiterverarbeitung fehlgeschlagen.'.
+*      ELSE.
+*        lv_logmessage = 'Daten wurden in MXF gelesen und verarbeitet.'.
+*      ENDIF.
+*
+*      write_log( EXPORTING iv_updateset = ls_updateset
+*                     iv_filename = ls_data-filename
+*                     iv_loglevel = 1
+*                     iv_logmessage = lv_logmessage ).
+
+      "Falls Vtype in MXF nicht aktiv vorhanden ist, wird diese Meldung in Loglevel 2 der FioriApp geschrieben
+      IF ls_return-id = '/MXF/MSG_DDIC' AND ls_return-number = '155'.
+        lv_return_msg = ls_return-message.
+        write_log( EXPORTING iv_updateset = ls_updateset
+          iv_filename = ls_data-filename
+          iv_loglevel = 2
+          iv_logmessage =  lv_return_msg ).
+      ENDIF.
+
+    ENDIF.
+
+    "Ausgabe Statistik
+    IF ls_statistics IS NOT INITIAL.
+      DATA lv_statistics TYPE string.
+      lv_statistics = ls_statistics-message.
+      write_log( EXPORTING iv_updateset = ls_updateset
+        iv_filename = ls_data-filename
+        iv_loglevel = 1
+        iv_logmessage = lv_statistics ).
+    ENDIF.
+
+
+    ls_data-value = ''.
+
+    ls_data-guid = ls_dataset-import_id.
+    ls_data-importstatus = lv_status.
+
+    " Meldungen zeilenweise auf 2ter Ebene ausgeben -> nicht mehr notwendig da file zum Download angeboten wird
+*    LOOP AT lt_return INTO ls_return.
+*      CLEAR lv_message.
+*      CONCATENATE ls_return-type ls_return-message INTO lv_message SEPARATED BY '='.
+*      CONCATENATE ls_data-message lv_message INTO ls_data-message SEPARATED BY '|'.
+*
+*      write_log( EXPORTING iv_updateset = ls_updateset
+*                     iv_filename = ls_data-filename
+*                     iv_loglevel = 2
+*                     iv_logmessage = lv_message ).
+*    ENDLOOP.
+
+    CONCATENATE '[[messages]]' ls_data-message '[[/messages]]' INTO ls_data-message.
+
+    ls_data-runid = lv_runid.
+    ls_data-timestamp = ls_dataset-import_on.
+
+  ENDMETHOD.
+
+
+* <SIGNATURE>---------------------------------------------------------------------------------------+
+* | Static Private Method ZCL_Z_FILE2SAP_DPC_EXT=>WRITE_LOG
+* +-------------------------------------------------------------------------------------------------+
+* | [--->] IV_UPDATESET                   TYPE        ZF2S_IMPORT
+* | [--->] IV_LOGLEVEL                    TYPE        I
+* | [--->] IV_FILENAME                    TYPE        STRING
+* | [--->] IV_LOGMESSAGE                  TYPE        STRING(optional)
+* +--------------------------------------------------------------------------------------</SIGNATURE>
+  METHOD write_log.
+    DATA ls_log TYPE zf2s_import_log.
+
+    ls_log-import_id = iv_updateset-import_id.
+    CALL FUNCTION 'GUID_CREATE'
+      IMPORTING
+        ev_guid_16 = ls_log-log_id.
+
+    ls_log-log_user = sy-uname.
+    GET TIME STAMP FIELD ls_log-log_on.
+    ls_log-loglevel = iv_loglevel.
+    IF iv_logmessage IS NOT INITIAL.
+      ls_log-action = iv_logmessage.
+    ELSE.
+      IF iv_updateset-status = 'E'.
+        CONCATENATE 'Dateiverarbeitung von Datei' iv_filename 'ist fehlgeschlagen.' INTO ls_log-action SEPARATED BY space.
+      ELSEIF iv_updateset-status = 'W'.
+        CONCATENATE 'Dateiverarbeitung von Datei' iv_filename 'hat begonnen.' INTO ls_log-action SEPARATED BY space.
+      ENDIF.
+    ENDIF.
+    INSERT INTO zf2s_import_log VALUES ls_log.
+
+
+
+
+  ENDMETHOD.
+
+
+* <SIGNATURE>---------------------------------------------------------------------------------------+
+* | Instance Protected Method ZCL_Z_FILE2SAP_DPC_EXT->ZC_C_F2S_SCENARI_GET_ENTITYSET
+* +-------------------------------------------------------------------------------------------------+
+* | [--->] IV_ENTITY_NAME                 TYPE        STRING
+* | [--->] IV_ENTITY_SET_NAME             TYPE        STRING
+* | [--->] IV_SOURCE_NAME                 TYPE        STRING
+* | [--->] IT_FILTER_SELECT_OPTIONS       TYPE        /IWBEP/T_MGW_SELECT_OPTION
+* | [--->] IS_PAGING                      TYPE        /IWBEP/S_MGW_PAGING
+* | [--->] IT_KEY_TAB                     TYPE        /IWBEP/T_MGW_NAME_VALUE_PAIR
+* | [--->] IT_NAVIGATION_PATH             TYPE        /IWBEP/T_MGW_NAVIGATION_PATH
+* | [--->] IT_ORDER                       TYPE        /IWBEP/T_MGW_SORTING_ORDER
+* | [--->] IV_FILTER_STRING               TYPE        STRING
+* | [--->] IV_SEARCH_STRING               TYPE        STRING
+* | [--->] IO_TECH_REQUEST_CONTEXT        TYPE REF TO /IWBEP/IF_MGW_REQ_ENTITYSET(optional)
+* | [<---] ET_ENTITYSET                   TYPE        ZCL_Z_FILE2SAP_MPC=>TT_ZC_C_F2S_SCENARIOSTYPE
+* | [<---] ES_RESPONSE_CONTEXT            TYPE        /IWBEP/IF_MGW_APPL_SRV_RUNTIME=>TY_S_MGW_RESPONSE_CONTEXT
+* | [!CX!] /IWBEP/CX_MGW_BUSI_EXCEPTION
+* | [!CX!] /IWBEP/CX_MGW_TECH_EXCEPTION
+* +--------------------------------------------------------------------------------------</SIGNATURE>
+  METHOD zc_c_f2s_scenari_get_entityset.
+
+    FIELD-SYMBOLS <ls_entityset> LIKE LINE OF et_entityset.
+    DATA et_authority_entityset TYPE  zcl_z_file2sap_mpc=>tt_zc_c_f2s_scenariostype.
+
+    SELECT * FROM zc_c_f2s_scenarios
+      INTO TABLE @et_authority_entityset. "@et_authority_entityset.
+
+*    "Innerhalb der Schleife wird überprüft, ob Benutzer die entsprechende Berechtigung für Dateiverarbeitungen besitzt
+    LOOP AT et_authority_entityset ASSIGNING <ls_entityset>.
+
+      AUTHORITY-CHECK OBJECT 'ZF2S_ALL' ID 'VTYPESTR' FIELD 'ZMXF_STR_FI_TOURISTIK'.
+      IF sy-subrc = 0 AND <ls_entityset>-structurename = 'ZMXF_STR_FI_TOURISTIK'.
+        APPEND <ls_entityset> TO et_entityset.
+      ENDIF.
+
+      AUTHORITY-CHECK OBJECT 'ZF2S_ALL' ID 'VTYPESTR' FIELD 'ZMXF_STR_FIAA_AS01'.
+      IF sy-subrc = 0 AND <ls_entityset>-structurename = 'ZMXF_STR_FIAA_AS01'.
+        APPEND <ls_entityset> TO et_entityset.
+      ENDIF.
+
+      AUTHORITY-CHECK OBJECT 'ZF2S_ALL' ID 'VTYPESTR' FIELD 'ZMXF_STR_FIAA_AS02'.
+      IF sy-subrc = 0 AND <ls_entityset>-structurename = 'ZMXF_STR_FIAA_AS02'.
+        APPEND <ls_entityset> TO et_entityset.
+      ENDIF.
+
+      AUTHORITY-CHECK OBJECT 'ZF2S_ALL' ID 'VTYPESTR' FIELD 'ZMXF_STR_ABAN_ABAON'.
+      IF sy-subrc = 0 AND <ls_entityset>-structurename = 'ZMXF_STR_ABAVN_ABAON'.
+        APPEND <ls_entityset> TO et_entityset.
+      ENDIF.
+
+      AUTHORITY-CHECK OBJECT 'ZF2S_ALL' ID 'VTYPESTR' FIELD 'ZMXF_STR_FIAA_ABIF'.
+      IF sy-subrc = 0 AND <ls_entityset>-structurename = 'ZMXF_STR_FIAA_ABIF'.
+        APPEND <ls_entityset> TO et_entityset.
+      ENDIF.
+
+      AUTHORITY-CHECK OBJECT 'ZF2S_ALL' ID 'VTYPESTR' FIELD 'ZMXF_STR_FIAA_ABNAN'.
+      IF sy-subrc = 0 AND <ls_entityset>-structurename = 'ZMXF_STR_FIAA_ABNAN'.
+        APPEND <ls_entityset> TO et_entityset.
+      ENDIF.
+
+      AUTHORITY-CHECK OBJECT 'ZF2S_ALL' ID 'VTYPESTR' FIELD 'ZMXF_STR_ABUMN'.
+      IF sy-subrc = 0 AND <ls_entityset>-structurename = 'ZMXF_STR_ABUMN'.
+        APPEND <ls_entityset> TO et_entityset.
+      ENDIF.
+
+      AUTHORITY-CHECK OBJECT 'ZF2S_ALL' ID 'VTYPESTR' FIELD 'ZMXF_STR_MM_MIRO_BB'.
+      IF sy-subrc = 0 AND <ls_entityset>-structurename = 'ZMXF_STR_MM_MIRO_BB'.
+        APPEND <ls_entityset> TO et_entityset.
+      ENDIF.
+
+      AUTHORITY-CHECK OBJECT 'ZF2S_ALL' ID 'VTYPESTR' FIELD 'ZMXF_STR_MM_MIRO'.
+      IF sy-subrc = 0 AND <ls_entityset>-structurename = 'ZMXF_STR_MM_MIRO'.
+        APPEND <ls_entityset> TO et_entityset.
+      ENDIF.
+
+      AUTHORITY-CHECK OBJECT 'ZF2S_ALL' ID 'VTYPESTR' FIELD 'ZMXF_STR_MIRO_RIT'.
+      IF sy-subrc = 0 AND <ls_entityset>-structurename = 'ZMXF_STR_MIRO_RIT'.
+        APPEND <ls_entityset> TO et_entityset.
+      ENDIF.
+
+      AUTHORITY-CHECK OBJECT 'ZF2S_ALL' ID 'VTYPESTR' FIELD 'ZMXF_STR_MIRO_MOR'.
+      IF sy-subrc = 0 AND <ls_entityset>-structurename = 'ZMXF_STR_MIRO_MOR'.
+        APPEND <ls_entityset> TO et_entityset.
+      ENDIF.
+
+      AUTHORITY-CHECK OBJECT 'ZF2S_ALL' ID 'VTYPESTR' FIELD 'ZMXF_STR_MM_MIRO_BB_RIS'.
+      IF sy-subrc = 0 AND <ls_entityset>-structurename = 'ZMXF_STR_MM_MIRO_BB_RIS'.
+        APPEND <ls_entityset> TO et_entityset.
+      ENDIF.
+
+      AUTHORITY-CHECK OBJECT 'ZF2S_ALL' ID 'VTYPESTR' FIELD 'ZMXF_GOODS_MOVEMENT'.
+      IF sy-subrc = 0 AND <ls_entityset>-structurename = 'ZMXF_GOODS_MOVEMENT'.
+        APPEND <ls_entityset> TO et_entityset.
+      ENDIF.
+
+      AUTHORITY-CHECK OBJECT 'ZF2S_ALL' ID 'VTYPESTR' FIELD 'ZMXF_STR_MM_MATSTAMM1'.
+      IF sy-subrc = 0 AND <ls_entityset>-structurename = 'ZMXF_STR_MM_MATSTAMM1'.
+        APPEND <ls_entityset> TO et_entityset.
+      ENDIF.
+
+      AUTHORITY-CHECK OBJECT 'ZF2S_ALL' ID 'VTYPESTR' FIELD 'ZMXF_FUNCLOC_CREATE'.
+      IF sy-subrc = 0 AND <ls_entityset>-structurename = 'ZMXF_FUNCLOC_CREATE'.
+        APPEND <ls_entityset> TO et_entityset.
+      ENDIF.
+
+      AUTHORITY-CHECK OBJECT 'ZF2S_ALL' ID 'VTYPESTR' FIELD 'ZMXF_STR_FI'.
+      IF sy-subrc = 0 AND <ls_entityset>-structurename = 'ZMXF_STR_FI'.
+        APPEND <ls_entityset> TO et_entityset.
+      ENDIF.
+
+      AUTHORITY-CHECK OBJECT 'ZF2S_ALL' ID 'VTYPESTR' FIELD 'ZMXF_STR_FI_FAVORBEI'.
+      IF sy-subrc = 0 AND <ls_entityset>-structurename = 'ZMXF_STR_FI_FAVORBEI'.
+        APPEND <ls_entityset> TO et_entityset.
+      ENDIF.
+
+      AUTHORITY-CHECK OBJECT 'ZF2S_ALL' ID 'VTYPESTR' FIELD 'ZMXF_STR_FI_WAHLHELFER'.
+      IF sy-subrc = 0 AND <ls_entityset>-structurename = 'ZMXF_STR_FI_WAHLHELFER'.
+        APPEND <ls_entityset> TO et_entityset.
+      ENDIF.
+
+      AUTHORITY-CHECK OBJECT 'ZF2S_ALL' ID 'VTYPESTR' FIELD 'ZMXF_STR_FI_SOJA'.
+      IF sy-subrc = 0 AND <ls_entityset>-structurename = 'ZMXF_STR_FI_SOJA'.
+        APPEND <ls_entityset> TO et_entityset.
+      ENDIF.
+
+      AUTHORITY-CHECK OBJECT 'ZF2S_ALL' ID 'VTYPESTR' FIELD 'ZMXF_MAP_WBG_BUK'.
+      IF sy-subrc = 0 AND <ls_entityset>-structurename = 'ZMXF_MAP_WBG_BUK'.
+        APPEND <ls_entityset> TO et_entityset.
+      ENDIF.
+
+      AUTHORITY-CHECK OBJECT 'ZF2S_ALL' ID 'VTYPESTR' FIELD 'ZMXF_STR_CO_KB21'.
+      IF sy-subrc = 0 AND <ls_entityset>-structurename = 'ZMXF_STR_CO_KB21'.
+        APPEND <ls_entityset> TO et_entityset.
+      ENDIF.
+
+      AUTHORITY-CHECK OBJECT 'ZF2S_ALL' ID 'VTYPESTR' FIELD 'ZMXF_STR_CO_SKZ'.
+      IF sy-subrc = 0 AND <ls_entityset>-structurename = 'ZMXF_STR_CO_SKZ'.
+        APPEND <ls_entityset> TO et_entityset.
+      ENDIF.
+
+      AUTHORITY-CHECK OBJECT 'ZF2S_ALL' ID 'VTYPESTR' FIELD 'ZMXF_STR_CO_COSTCENTER'.
+      IF sy-subrc = 0 AND <ls_entityset>-structurename = 'ZMXF_STR_CO_COSTCENTER'.
+        APPEND <ls_entityset> TO et_entityset.
+      ENDIF.
+
+      AUTHORITY-CHECK OBJECT 'ZF2S_ALL' ID 'VTYPESTR' FIELD 'ZMXF_STR_CO_LTARIF'.
+      IF sy-subrc = 0 AND <ls_entityset>-structurename = 'ZMXF_STR_CO_LTARIF'.
+        APPEND <ls_entityset> TO et_entityset.
+      ENDIF.
+
+      AUTHORITY-CHECK OBJECT 'ZF2S_ALL' ID 'VTYPESTR' FIELD 'ZMXF_STR_CO_CHANGE_COSTCENTER'.
+      IF sy-subrc = 0 AND <ls_entityset>-structurename = 'ZMXF_STR_CO_CHANGE_COSTCENTER'.
+        APPEND <ls_entityset> TO et_entityset.
+      ENDIF.
+
+      AUTHORITY-CHECK OBJECT 'ZF2S_ALL' ID 'VTYPESTR' FIELD 'ZMXF_STR_CO_CJR2'.
+      IF sy-subrc = 0 AND <ls_entityset>-structurename = 'ZMXF_STR_CO_CJR2'.
+        APPEND <ls_entityset> TO et_entityset.
+      ENDIF.
+
+      AUTHORITY-CHECK OBJECT 'ZF2S_ALL' ID 'VTYPESTR' FIELD 'ZMXF_STR_CO_BUDGET'.
+      IF sy-subrc = 0 AND <ls_entityset>-structurename = 'ZMXF_STR_CO_BUDGET'.
+        APPEND <ls_entityset> TO et_entityset.
+      ENDIF.
+
+      AUTHORITY-CHECK OBJECT 'ZF2S_ALL' ID 'VTYPESTR' FIELD 'ZMXF_STR_CO_KP06'.
+      IF sy-subrc = 0 AND <ls_entityset>-structurename = 'ZMXF_STR_CO_KP06'.
+        APPEND <ls_entityset> TO et_entityset.
+      ENDIF.
+
+      AUTHORITY-CHECK OBJECT 'ZF2S_ALL' ID 'VTYPESTR' FIELD 'ZMXF_STR_REFX_PLAN_AE'.
+      IF sy-subrc = 0 AND <ls_entityset>-structurename = 'ZMXF_STR_REFX_PLAN_AE'.
+        APPEND <ls_entityset> TO et_entityset.
+      ENDIF.
+
+      AUTHORITY-CHECK OBJECT 'ZF2S_ALL' ID 'VTYPESTR' FIELD 'ZMXF_STR_FI_STRAMUC'.
+      IF sy-subrc = 0 AND <ls_entityset>-structurename = 'ZMXF_STR_FI_STRAMUC'.
+        APPEND <ls_entityset> TO et_entityset.
+      ENDIF.
+
+      AUTHORITY-CHECK OBJECT 'ZF2S_ALL' ID 'VTYPESTR' FIELD 'ZMXF_STR_FI_GRU'.
+      IF sy-subrc = 0 AND ( <ls_entityset>-structurename = 'ZMXF_STR_FI_GRU_INTERN' OR <ls_entityset>-structurename = 'ZMXF_MAP_GRU_BUK' ).
+        APPEND <ls_entityset> TO et_entityset.
+      ENDIF.
+
+      AUTHORITY-CHECK OBJECT 'ZF2S_ALL' ID 'VTYPESTR' FIELD 'ZMXF_STR_FI_WBG'.
+      IF sy-subrc = 0 AND <ls_entityset>-structurename = 'ZMXF_STR_FI_WBG'.
+        APPEND <ls_entityset> TO et_entityset.
+      ENDIF.
+
+      AUTHORITY-CHECK OBJECT 'ZF2S_ALL' ID 'VTYPESTR' FIELD 'ZMXF_STR_ABZON'.
+      IF sy-subrc = 0 AND <ls_entityset>-structurename = 'ZMXF_STR_ABZON'.
+        APPEND <ls_entityset> TO et_entityset.
+      ENDIF.
+
+      AUTHORITY-CHECK OBJECT 'ZF2S_ALL' ID 'VTYPESTR' FIELD 'ZMXF_STR_FIAA_ZUSATZ'.
+      IF sy-subrc = 0 AND <ls_entityset>-structurename = 'ZMXF_STR_FIAA_AS02_ZUSATZ'.
+        APPEND <ls_entityset> TO et_entityset.
+      ENDIF.
+
+      AUTHORITY-CHECK OBJECT 'ZF2S_ALL' ID 'VTYPESTR' FIELD 'ZMXF_STR_PM_IE01'.
+      IF sy-subrc = 0 AND <ls_entityset>-structurename = 'ZMXF_EQUIPMENT_CREATE'.
+        APPEND <ls_entityset> TO et_entityset.
+      ENDIF.
+
+      AUTHORITY-CHECK OBJECT 'ZF2S_ALL' ID 'VTYPESTR' FIELD 'ZMXF_STR_FI_WBG_AUE'.
+      IF sy-subrc = 0 AND ( <ls_entityset>-structurename = 'ZMXF_STR_FI_WBG_AUE' OR <ls_entityset>-structurename = 'ZMXF_STR_FI_WBG_ZAHLUNGEN' OR <ls_entityset>-structurename = 'ZMXF_STR_FI_WBG_INVESTIV' ).
+        APPEND <ls_entityset> TO et_entityset.
+      ENDIF.
+
+    ENDLOOP.
+
+
+*    CLEAR <ls_entityset>.
+
+    SORT et_entityset BY mappingid.
+
+    DATA: lv_strucname  TYPE string,
+          ls_struc      TYPE REF TO data,
+          lo_strucdescr TYPE REF TO cl_abap_structdescr.
+
+    LOOP AT et_entityset ASSIGNING <ls_entityset> WHERE structurename IS NOT INITIAL.
+      lv_strucname = <ls_entityset>-structurename.
+      CREATE DATA ls_struc TYPE (lv_strucname).
+      lo_strucdescr ?= cl_abap_structdescr=>describe_by_data_ref( p_data_ref = ls_struc ).
+      LOOP AT lo_strucdescr->components ASSIGNING FIELD-SYMBOL(<l_comp>).
+        CONCATENATE <ls_entityset>-headerline <l_comp>-name INTO <ls_entityset>-headerline SEPARATED BY '|'.
+      ENDLOOP.
+
+      REPLACE FIRST OCCURRENCE OF '|' IN <ls_entityset>-headerline WITH ''.
+
+      cl_fdt_ddic_services=>get_ddic_text( EXPORTING iv_langu       = 'D'
+                                               iv_typename    = CONV #( lv_strucname )
+                                     IMPORTING  ev_text        = <ls_entityset>-name ).
+    ENDLOOP.
+
+  ENDMETHOD.
+ENDCLASS.
